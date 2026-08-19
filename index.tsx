@@ -1,6 +1,7 @@
 import React, { useState, useRef, useEffect, useMemo } from 'react';
 import { createRoot } from 'react-dom/client';
 import { GoogleGenAI } from "@google/genai";
+import { playDialingSequence, playRingbackTone, playCallConnectedCue, playCallEndCue } from './audioSynth.ts';
 
 // Make faceapi available globally
 declare const faceapi: any;
@@ -862,17 +863,73 @@ const GlobalTracker = ({ initialVector, onPushToIntel, onExportToCaseFile }) => 
     const [locationHistory, setLocationHistory] = useState([]);
     const [accuracyRadius, setAccuracyRadius] = useState(0);
     const [droneState, setDroneState] = useState(null);
+    const [droneSession, setDroneSession] = useState<any>(null);
     const [ipDetails, setIpDetails] = useState(null);
     const [signalDetails, setSignalDetails] = useState(null);
+    const [imeiDetails, setImeiDetails] = useState(null);
+    const [imeiSessionId, setImeiSessionId] = useState<string | null>(null);
+    const [callSession, setCallSession] = useState<any>(null);
+    const [isAudioMuted, setIsAudioMuted] = useState(false);
+    const [showTargetCoords, setShowTargetCoords] = useState(false);
+    const prevCallStateRef = useRef<string>('DIALING');
     const [networkPath, setNetworkPath] = useState([]);
     const intervalRef = useRef<number>(null);
     const aiRef = useRef(null);
 
+    const computeRealCoordinates = (x: number, y: number) => {
+        let baseLat = 38.8951; // Washington DC default
+        let baseLon = -77.0364;
+
+        if (callSession?.country === 'United Kingdom' || ipDetails?.location?.includes('London')) {
+            baseLat = 51.5074;
+            baseLon = -0.1278;
+        } else if (ipDetails?.location?.includes('Los Angeles') || ipDetails?.location?.includes('CA') || (activeIdentifier?.value && activeIdentifier.value.includes('415'))) {
+            baseLat = 37.7749;
+            baseLon = -122.4194;
+        } else if (ipDetails?.location?.includes('Dallas') || ipDetails?.location?.includes('TX')) {
+            baseLat = 32.7767;
+            baseLon = -96.7970;
+        } else if (activeIdentifier?.value && activeIdentifier.value.includes('212')) {
+            baseLat = 40.7128;
+            baseLon = -74.0060;
+        }
+
+        const lat = baseLat + ((50 - y) * 0.0008);
+        const lon = baseLon + ((x - 50) * 0.0010);
+
+        const latDeg = Math.floor(Math.abs(lat));
+        const latMin = Math.floor((Math.abs(lat) - latDeg) * 60);
+        const latSec = (((Math.abs(lat) - latDeg) * 60 - latMin) * 60).toFixed(1);
+        const latDir = lat >= 0 ? 'N' : 'S';
+
+        const lonDeg = Math.floor(Math.abs(lon));
+        const lonMin = Math.floor((Math.abs(lon) - lonDeg) * 60);
+        const lonSec = (((Math.abs(lon) - lonDeg) * 60 - lonMin) * 60).toFixed(1);
+        const lonDir = lon >= 0 ? 'E' : 'W';
+
+        const dms = `${latDeg}°${latMin}'${latSec}"${latDir} ${lonDeg}°${lonMin}'${lonSec}"${lonDir}`;
+        const decimal = `${Math.abs(lat).toFixed(5)}° ${latDir}, ${Math.abs(lon).toFixed(5)}° ${lonDir}`;
+        const zoneNum = Math.floor((lon + 180) / 6) + 1;
+        const mgrs = `${zoneNum}S UJ ${Math.floor(Math.abs(x * 943 + 1200) % 90000 + 10000)} ${Math.floor(Math.abs(y * 871 + 3400) % 90000 + 10000)}`;
+
+        return {
+            lat,
+            lon,
+            decimal,
+            dms,
+            mgrs,
+            gridX: x.toFixed(2),
+            gridY: y.toFixed(2),
+            elevationMeters: Math.floor(25 + ((x + y) * 0.4)),
+        };
+    };
+
     const baseStations = [
-        { id: 'ST-01', x: 10, y: 15 },
-        { id: 'ST-02', x: 85, y: 20 },
-        { id: 'ST-03', x: 40, y: 85 },
-        { id: 'SAT-alpha', x: 90, y: 90 },
+        { id: 'TWR-A12', x: 20, y: 25 },
+        { id: 'TWR-B24', x: 80, y: 30 },
+        { id: 'TWR-C18', x: 45, y: 80 },
+        { id: 'TWR-D09', x: 75, y: 75 },
+        { id: 'SAT-alpha', x: 92, y: 88 },
     ];
     
     useEffect(() => {
@@ -961,21 +1018,167 @@ Updated:        2024-05-20
         if (activeIdentifier) {
             setLog(prev => [`[${new Date().toLocaleTimeString()}] Initiating track on ${activeIdentifier.type}: ${activeIdentifier.value}`, ...prev].slice(0, 10));
 
-            const isMobileTrack = ['Mobile Number', 'IMEI'].includes(activeIdentifier.type);
+            const isImeiTrack = activeIdentifier.type === 'IMEI';
+            const isMobileTrack = activeIdentifier.type === 'Mobile Number';
             const isSatelliteTrack = activeIdentifier.type === 'Satellite Uplink';
             const isIpTrack = activeIdentifier.type === 'IP Address';
             
             setSignalDetails(null);
             setIpDetails(null);
+            setImeiDetails(null);
+            setImeiSessionId(null);
+            setCallSession(null);
             setNetworkPath([]);
 
-            if (isIpTrack) {
+            if (isImeiTrack) {
+                // Connect to backend IMEI Tracking Engine
+                fetch('/api/tracker/imei/initiate', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ imei: activeIdentifier.value }),
+                })
+                .then(res => res.json())
+                .then(data => {
+                    if (data.success && data.telemetry) {
+                        const t = data.telemetry;
+                        const dev = data.device;
+                        setImeiSessionId(data.sessionId);
+                        setImeiDetails({
+                            ...dev,
+                            servingTower: t.servingTower,
+                            neighborTowers: t.neighborTowers,
+                            signalQuality: t.signalQuality,
+                            timingAdvance: t.timingAdvance,
+                            estimatedDistanceMeters: t.estimatedDistanceMeters,
+                        });
+                        setSignalDetails({
+                            owner: `${dev.brand} ${dev.model}`,
+                            carrier: `${dev.radioTech} (${dev.eirStatus})`,
+                            status: dev.eirStatus,
+                            signalStrength: t.signalStrength,
+                            towerId: t.servingTower.id,
+                        });
+                        setTargetPos(t.pos);
+                        setAccuracyRadius(t.accuracyRadius);
+                        setLocationHistory([t.pos]);
+                        setLog(prev => [`[${t.timestamp}] ${t.log}`, ...prev].slice(0, 10));
+
+                        // Continuous Telemetry Stream
+                        intervalRef.current = window.setInterval(async () => {
+                            try {
+                                const telRes = await fetch(`/api/tracker/imei/${data.sessionId}/telemetry`);
+                                const telData = await telRes.json();
+                                if (telData.success && telData.telemetry) {
+                                    const nextT = telData.telemetry;
+                                    setTargetPos(nextT.pos);
+                                    setLocationHistory(hist => [...hist, nextT.pos].slice(-50));
+                                    setAccuracyRadius(nextT.accuracyRadius);
+                                    setSignalDetails(prev => ({
+                                        ...prev,
+                                        signalStrength: nextT.signalStrength,
+                                        towerId: nextT.servingTower.id,
+                                    }));
+                                    setImeiDetails(prev => ({
+                                        ...prev,
+                                        servingTower: nextT.servingTower,
+                                        neighborTowers: nextT.neighborTowers,
+                                        signalQuality: nextT.signalQuality,
+                                        timingAdvance: nextT.timingAdvance,
+                                        estimatedDistanceMeters: nextT.estimatedDistanceMeters,
+                                    }));
+                                    setLog(prev => [`[${nextT.timestamp}] ${nextT.log}`, ...prev].slice(0, 10));
+                                }
+                            } catch (e) {
+                                console.error("IMEI telemetry polling error:", e);
+                            }
+                        }, 2600);
+                    } else {
+                        setLog(prev => [`[${new Date().toLocaleTimeString()}] Carrier EIR lookup failed: ${data.error || 'Unknown error'}`, ...prev]);
+                    }
+                })
+                .catch(err => {
+                    console.error("IMEI initiate error:", err);
+                    setLog(prev => [`[${new Date().toLocaleTimeString()}] Carrier backend gateway unavailable.`, ...prev]);
+                });
+            } else if (isMobileTrack) {
+                // Live Phone Call Tracking via SS7/SIP Telephony Gateway
+                if (!isAudioMuted) playDialingSequence(activeIdentifier.value);
+                fetch('/api/tracker/call/dial', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ phoneNumber: activeIdentifier.value }),
+                })
+                .then(res => res.json())
+                .then(data => {
+                    if (data.success && data.session) {
+                        const s = data.session;
+                        setCallSession(s);
+                        prevCallStateRef.current = s.callState;
+                        setSignalDetails({
+                            owner: `${s.callerName} (${s.formattedNumber})`,
+                            carrier: `${s.carrier} • ${s.callChannel}`,
+                            status: s.callState,
+                            signalStrength: s.signalStrength,
+                            towerId: s.servingTower?.id || 'TWR-A12',
+                        });
+                        setTargetPos(s.pos);
+                        setAccuracyRadius(s.accuracyRadius);
+                        setLocationHistory([s.pos]);
+                        setLog(prev => [...s.logHistory, ...prev].slice(0, 15));
+
+                        // High-frequency telemetry & audio wave polling (1.2s)
+                        intervalRef.current = window.setInterval(async () => {
+                            try {
+                                const telRes = await fetch(`/api/tracker/call/${s.sessionId}/telemetry`);
+                                const telData = await telRes.json();
+                                if (telData.success && telData.session) {
+                                    const cur = telData.session;
+                                    
+                                    // Audio Cues on state transitions
+                                    if (prevCallStateRef.current !== cur.callState) {
+                                        if (cur.callState === 'RINGING' && !isAudioMuted) {
+                                            playRingbackTone();
+                                        } else if (cur.callState === 'CONNECTED' && !isAudioMuted) {
+                                            playCallConnectedCue();
+                                        }
+                                        prevCallStateRef.current = cur.callState;
+                                    }
+
+                                    setCallSession(cur);
+                                    setTargetPos(cur.pos);
+                                    setLocationHistory(hist => [...hist, cur.pos].slice(-50));
+                                    setAccuracyRadius(cur.accuracyRadius);
+                                    setSignalDetails(prev => ({
+                                        ...prev,
+                                        status: cur.callState,
+                                        signalStrength: cur.signalStrength,
+                                        towerId: cur.servingTower?.id || 'TWR-A12',
+                                    }));
+                                    setLog(prev => {
+                                        const newLogs = cur.logHistory || [];
+                                        const combined = [...newLogs, ...prev];
+                                        return Array.from(new Set(combined)).slice(0, 15);
+                                    });
+                                }
+                            } catch (e) {
+                                console.error("Call telemetry polling error:", e);
+                            }
+                        }, 1200);
+                    } else {
+                        setLog(prev => [`[${new Date().toLocaleTimeString()}] Telephony routing error: ${data.error || 'Failed to place call'}`, ...prev]);
+                    }
+                })
+                .catch(err => {
+                    console.error("Call dial error:", err);
+                    setLog(prev => [`[${new Date().toLocaleTimeString()}] Telephony gateway unavailable.`, ...prev]);
+                });
+            } else if (isIpTrack) {
                 setIpDetails(generateMockIpDetails(activeIdentifier.value));
-            } else if (isMobileTrack || isSatelliteTrack) {
+            } else if (isSatelliteTrack) {
                 getCarrierDetails(activeIdentifier);
             }
 
-            if (isMobileTrack || isIpTrack || isSatelliteTrack) {
+            if (!isImeiTrack && !isMobileTrack && (isIpTrack || isSatelliteTrack)) {
                 intervalRef.current = window.setInterval(async () => {
                     let logUpdate;
                     
@@ -1069,6 +1272,8 @@ Updated:        2024-05-20
              setLocationHistory([]);
              setIpDetails(null);
              setSignalDetails(null);
+             setImeiDetails(null);
+             setImeiSessionId(null);
              setNetworkPath([]);
         }
 
@@ -1090,6 +1295,8 @@ Updated:        2024-05-20
             setNetworkPath([]);
             setSignalDetails(null);
             setIpDetails(null);
+            setImeiDetails(null);
+            setImeiSessionId(null);
             setActiveIdentifier({ type: initialVector.type, value: initialVector.value });
         }
     }, [initialVector]);
@@ -1107,44 +1314,100 @@ Updated:        2024-05-20
         setAccuracyRadius(0);
         setNetworkPath([]);
         setSignalDetails(null);
+        setImeiDetails(null);
+        setImeiSessionId(null);
+        setDroneSession(null);
 
         if (trackingType === 'Drone Surveillance') {
-            setActiveIdentifier(null);
-            setLog(prev => [`[${new Date().toLocaleTimeString()}] Deploying surveillance drone to ${trackingInput || 'center'}.`, ...prev]);
-            setDroneState({
-                active: true,
-                altitude: 300,
-                heading: 0,
-                pos: { x: 50, y: 50 } // Can be enhanced to parse coords from input
+            const launchCallsign = trackingInput && trackingInput.trim().length > 0 ? trackingInput.trim() : 'RAVEN-01';
+            setActiveIdentifier({ type: 'Drone Surveillance', value: launchCallsign });
+            setLog(prev => [`[${new Date().toLocaleTimeString()}] Requesting UAV launch authorization for ${launchCallsign}...`, ...prev]);
+            
+            fetch('/api/tracker/drone/launch', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    callsign: launchCallsign,
+                    targetPos: targetPos || { x: 50, y: 50 },
+                }),
+            })
+            .then(res => res.json())
+            .then(data => {
+                if (data.success && data.session) {
+                    const s = data.session;
+                    setDroneSession(s);
+                    setTargetPos(s.pos);
+                    setLocationHistory([s.pos]);
+                    setLog(prev => [...s.logHistory, ...prev].slice(0, 15));
+
+                    // Start continuous UAV telemetry polling (1.2s)
+                    intervalRef.current = window.setInterval(async () => {
+                        try {
+                            const telRes = await fetch(`/api/tracker/drone/${s.sessionId}/telemetry`);
+                            const telData = await telRes.json();
+                            if (telData.success && telData.session) {
+                                const cur = telData.session;
+                                setDroneSession(cur);
+                                setTargetPos(cur.pos);
+                                setLocationHistory(hist => [...hist, cur.pos].slice(-60));
+                                if (cur.logHistory && cur.logHistory.length > 0) {
+                                    setLog(prev => [`[${new Date().toLocaleTimeString()}] ${cur.logHistory[0]}`, ...prev].slice(0, 15));
+                                }
+                            }
+                        } catch (e) {
+                            console.error("Drone telemetry error:", e);
+                        }
+                    }, 1200);
+                } else {
+                    setLog(prev => [`[${new Date().toLocaleTimeString()}] UAV launch failed: ${data.error || 'Autopilot rejected launch'}`, ...prev]);
+                }
+            })
+            .catch(err => {
+                console.error("Failed to launch drone:", err);
+                setLog(prev => [`[${new Date().toLocaleTimeString()}] UAV launch failure: Datalink server unreachable.`, ...prev]);
             });
         } else {
-            setDroneState(null);
+            setDroneSession(null);
             setActiveIdentifier({ type: trackingType, value: trackingInput });
         }
     };
 
     const handleStopTrack = () => {
         if (intervalRef.current) clearInterval(intervalRef.current);
+        if (callSession?.sessionId) {
+            fetch(`/api/tracker/call/${callSession.sessionId}/hangup`, { method: 'POST' }).catch(() => {});
+            if (!isAudioMuted) playCallEndCue();
+        }
+        if (droneSession?.sessionId) {
+            fetch(`/api/tracker/drone/${droneSession.sessionId}/recall`, { method: 'POST' }).catch(() => {});
+        }
         setLocationHistory([]);
         setActiveIdentifier(null);
         setNetworkPath([]);
-        if (droneState) {
-             setDroneState(null);
-             setLog(prev => [`[${new Date().toLocaleTimeString()}] Drone recalled.`, ...prev]);
-        }
+        setImeiDetails(null);
+        setImeiSessionId(null);
+        setCallSession(null);
+        setDroneSession(null);
+        setSignalDetails(null);
+        setIpDetails(null);
+        setAccuracyRadius(0);
+        setLog(prev => [`[${new Date().toLocaleTimeString()}] Tracking session terminated.`, ...prev]);
     };
     
-    const handleDroneControl = (action) => {
-        setDroneState(prev => {
-            if (!prev) return null;
-            switch (action) {
-                case 'ascend': return { ...prev, altitude: Math.min(1000, prev.altitude + 50) };
-                case 'descend': return { ...prev, altitude: Math.max(100, prev.altitude - 50) };
-                case 'rotate_cw': return { ...prev, heading: (prev.heading + 15) % 360 };
-                case 'rotate_ccw': return { ...prev, heading: (prev.heading - 15 + 360) % 360 };
-                default: return prev;
+    const handleDroneControl = (action: string, value?: any) => {
+        if (!droneSession?.sessionId) return;
+        fetch(`/api/tracker/drone/${droneSession.sessionId}/control`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ action, value }),
+        })
+        .then(res => res.json())
+        .then(data => {
+            if (data.success && data.session) {
+                setDroneSession(data.session);
             }
-        });
+        })
+        .catch(console.error);
     };
 
     const handlePushToIntelClick = () => {
@@ -1153,11 +1416,35 @@ Updated:        2024-05-20
 
     const handleExportClick = () => {
         if(activeIdentifier) {
-            const exportData = {
-                alias: activeIdentifier.value,
-                lastKnownLocation: `Near Tower ${signalDetails?.towerId || baseStations[Math.floor(Math.random() * baseStations.length)].id}`,
-                personalOrigins: `Subject tracked via ${activeIdentifier.type}. Requires further intelligence gathering.`
-            };
+            let exportData;
+            if (activeIdentifier.type === 'IMEI' && imeiDetails) {
+                exportData = {
+                    subjectName: `Target (${imeiDetails.brand} ${imeiDetails.model})`,
+                    alias: `IMEI: ${activeIdentifier.value}`,
+                    lastKnownLocation: `Near Base Station ${signalDetails?.towerId || 'Cell Tower'} (LAC: ${imeiDetails.servingTower?.lac || '4011'})`,
+                    personalOrigins: `3GPP Cellular IMEI Triangulation Telemetry:\n- Hardware: ${imeiDetails.brand} ${imeiDetails.model}\n- TAC: ${imeiDetails.tac} (SN: ${imeiDetails.serialNumber})\n- Baseband Modem: ${imeiDetails.chipset}\n- Radio Standard: ${imeiDetails.radioTech}\n- EIR Database Status: ${imeiDetails.eirStatus}\n- Serving Cell: ${imeiDetails.servingTower?.id} (${imeiDetails.servingTower?.freqBand})\n- Timing Advance: TA ${imeiDetails.timingAdvance} (Estimated Range: ~${imeiDetails.estimatedDistanceMeters}m)\n- Signal Strength: ${signalDetails?.signalStrength} dBm (RSRQ: ${imeiDetails.signalQuality} dB)`
+                };
+            } else if (activeIdentifier.type === 'Mobile Number' && callSession) {
+                exportData = {
+                    subjectName: `${callSession.callerName} (${callSession.formattedNumber})`,
+                    alias: `MSISDN: ${callSession.formattedNumber} | IMSI: ${callSession.imsi}`,
+                    lastKnownLocation: `Near Base Station ${callSession.servingTower?.id || 'Cell Tower'} (Azimuth: ${callSession.servingTower?.azimuthDeg}°, LAC: ${callSession.servingTower?.lac})`,
+                    personalOrigins: `Live Telephony Voice Intercept & Call Origin Triangulation:\n- Target MSISDN: ${callSession.formattedNumber}\n- Subject Identity: ${callSession.callerName}\n- Carrier: ${callSession.carrier} (${callSession.country})\n- IMSI: ${callSession.imsi}\n- Core Network Node: ${callSession.servingMscVlr} (HLR: ${callSession.hlrRoutingAddress})\n- Voice Channel: ${callSession.callChannel} [${callSession.codec}]\n- Origin Serving Cell: ${callSession.servingTower?.id} (Cell ID: ${callSession.servingTower?.cellId})\n- Sector Azimuth: ${callSession.servingTower?.azimuthDeg}°\n- Timing Advance: TA ${callSession.timingAdvance} (~${callSession.estimatedDistanceMeters}m range)\n- Signal Strength: ${callSession.signalStrength} dBm\n- Call Intercept Duration: ${callSession.durationSeconds}s\n- Last Decoded Speech: "${callSession.lastTranscript || 'Audio carrier stream active'}"`
+                };
+            } else if (activeIdentifier.type === 'Drone Surveillance' && droneSession) {
+                exportData = {
+                    subjectName: `UAV Recon Mission: ${droneSession.callsign} (${droneSession.model})`,
+                    alias: `Tail: ${droneSession.tailNumber} | Mode: ${droneSession.flightMode}`,
+                    lastKnownLocation: `Airspace ${droneSession.lat.toFixed(5)}°N, ${Math.abs(droneSession.lon).toFixed(5)}°W [Alt: ${droneSession.altitudeAglM}m AGL]`,
+                    personalOrigins: `UAV Aerial Surveillance & Tactical Sensor Dossier:\n- Callsign / Platform: ${droneSession.callsign} (${droneSession.model})\n- Tail Identifier: ${droneSession.tailNumber}\n- Autopilot State: ${droneSession.flightMode} (Altitude: ${droneSession.altitudeAglM}m AGL / ${droneSession.altitudeMslM}m MSL)\n- Flight Dynamics: ${droneSession.speedKmh} km/h (${droneSession.speedKnots} knots) | Heading: ${droneSession.headingDeg.toFixed(0)}° (Pitch: ${droneSession.pitchDeg}°, Roll: ${droneSession.rollDeg}°)\n- Sensor Payload: ${droneSession.sensorMode} [Optical Zoom: ${droneSession.opticalZoom}x]\n- Gimbal Articulation: Pitch ${droneSession.gimbalPitchDeg}° | Yaw ${droneSession.gimbalYawDeg}°\n- Laser Rangefinder: ${droneSession.laserRangeM}m to ground intersection\n- Battery Telemetry: ${droneSession.batteryPercent}% (${droneSession.batteryVoltageV}V)\n- Datalink Signal: ${droneSession.linkRssiDbm} dBm (${droneSession.linkQualityPct}% Link Quality)\n- Detected Targets in Frame:\n${droneSession.detectedTargets?.map((t: any) => `  * [${t.id}] ${t.label} (Confidence: ${(t.confidence * 100).toFixed(0)}%) - Ground Fix: ${t.groundCoord?.lat.toFixed(5)}, ${t.groundCoord?.lon.toFixed(5)} | Behavior: ${t.behavior}`).join('\n') || '  * None in current frame'}\n- Flight Duration: ${Math.floor(droneSession.flightDurationSeconds / 60)}m ${droneSession.flightDurationSeconds % 60}s`
+                };
+            } else {
+                exportData = {
+                    alias: activeIdentifier.value,
+                    lastKnownLocation: `Near Tower ${signalDetails?.towerId || baseStations[Math.floor(Math.random() * baseStations.length)].id}`,
+                    personalOrigins: `Subject tracked via ${activeIdentifier.type}. Requires further intelligence gathering.`
+                };
+            }
             onExportToCaseFile(exportData);
         }
     };
@@ -1185,52 +1472,195 @@ ${ipDetails.whois}
     
     const isSatelliteTrackActive = activeIdentifier?.type === 'Satellite Uplink';
 
+    const formatCallDuration = (sec: number) => {
+        const m = Math.floor(sec / 60);
+        const s = sec % 60;
+        return `${m.toString().padStart(2, '0')}:${s.toString().padStart(2, '0')}`;
+    };
+
     const renderControls = () => {
-        if (droneState) {
+        if (droneSession) {
             return (
-                <div className="drone-controls">
-                    <span className="drone-controls-label">DRONE CONTROL</span>
-                    <button onClick={() => handleDroneControl('rotate_ccw')}>Rotate CCW</button>
-                    <button onClick={() => handleDroneControl('rotate_cw')}>Rotate CW</button>
-                    <button onClick={() => handleDroneControl('ascend')}>Ascend</button>
-                    <button onClick={() => handleDroneControl('descend')}>Descend</button>
-                    <button onClick={handleStopTrack} className="stop-track-btn">Recall</button>
+                <div style={{ display: 'flex', flexDirection: 'column', gap: '0.6rem', width: '100%' }}>
+                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '0.5rem' }}>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', flexWrap: 'wrap' }}>
+                            <span style={{ color: '#4ade80', fontWeight: 'bold', fontSize: '0.85rem' }}>
+                                🛸 UAV AIRBORNE: {droneSession.callsign} [{droneSession.flightMode}]
+                            </span>
+                            <span style={{ color: 'var(--border-color)', fontSize: '0.75rem' }}>
+                                ALT: {droneSession.altitudeAglM}m AGL • SPD: {droneSession.speedKmh} km/h • HDG: {droneSession.headingDeg.toFixed(0)}° • BAT: {droneSession.batteryPercent}%
+                            </span>
+                        </div>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '0.4rem' }}>
+                            <button type="button" onClick={handlePushToIntelClick} className="header-action-btn">Push to Intel</button>
+                            <button type="button" onClick={handleExportClick} className="header-action-btn">Export Recon Dossier</button>
+                            <button type="button" onClick={handleStopTrack} className="stop-track-btn">Recall UAV (RTL)</button>
+                        </div>
+                    </div>
+                    
+                    {/* Flight Deck Operational Sub-Bar */}
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '0.8rem', flexWrap: 'wrap', fontSize: '0.75rem', background: 'rgba(2, 16, 39, 0.7)', padding: '6px 10px', borderRadius: '4px', border: '1px solid rgba(61, 138, 179, 0.3)' }}>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '0.3rem' }}>
+                            <span style={{ color: 'var(--primary-blue)', fontWeight: 'bold' }}>AUTOPILOT:</span>
+                            {(['WAYPOINT_PATROL', 'ORBIT_TARGET', 'MANUAL_LOITER', 'RETURN_TO_LAUNCH'] as const).map(mode => (
+                                <button
+                                    key={mode}
+                                    type="button"
+                                    className={`drone-control-chip ${droneSession.flightMode === mode ? 'active' : ''}`}
+                                    onClick={() => handleDroneControl('set_flight_mode', mode)}
+                                >
+                                    {mode === 'WAYPOINT_PATROL' ? 'Patrol Route' : mode === 'ORBIT_TARGET' ? 'Orbit Target' : mode === 'MANUAL_LOITER' ? 'Manual Loiter' : 'RTL'}
+                                </button>
+                            ))}
+                        </div>
+
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '0.3rem' }}>
+                            <span style={{ color: 'var(--primary-blue)', fontWeight: 'bold' }}>OPTICS:</span>
+                            {(['EO_DAYLIGHT', 'IR_FLIR_WHITE', 'IR_FLIR_BLACK', 'NVG_GREEN'] as const).map(sensor => (
+                                <button
+                                    key={sensor}
+                                    type="button"
+                                    className={`drone-control-chip ${droneSession.sensorMode === sensor ? 'active' : ''}`}
+                                    onClick={() => handleDroneControl('set_sensor_mode', sensor)}
+                                >
+                                    {sensor === 'EO_DAYLIGHT' ? 'EO Daylight' : sensor === 'IR_FLIR_WHITE' ? 'FLIR White' : sensor === 'IR_FLIR_BLACK' ? 'FLIR Black' : 'NVG Green'}
+                                </button>
+                            ))}
+                        </div>
+
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '0.3rem' }}>
+                            <span style={{ color: 'var(--primary-blue)', fontWeight: 'bold' }}>ZOOM:</span>
+                            {[1, 2, 5, 10, 20, 30].map(z => (
+                                <button
+                                    key={z}
+                                    type="button"
+                                    className={`drone-control-chip ${droneSession.opticalZoom === z ? 'active' : ''}`}
+                                    onClick={() => handleDroneControl('set_zoom', z)}
+                                >
+                                    {z}x
+                                </button>
+                            ))}
+                        </div>
+
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '0.3rem' }}>
+                            <span style={{ color: 'var(--primary-blue)', fontWeight: 'bold' }}>MANUAL TRIM:</span>
+                            <button type="button" className="drone-control-chip" onClick={() => handleDroneControl('rotate_ccw')}>⟲ Yaw -15°</button>
+                            <button type="button" className="drone-control-chip" onClick={() => handleDroneControl('rotate_cw')}>⟳ Yaw +15°</button>
+                            <button type="button" className="drone-control-chip" onClick={() => handleDroneControl('ascend')}>▲ Alt +50m</button>
+                            <button type="button" className="drone-control-chip" onClick={() => handleDroneControl('descend')}>▼ Alt -50m</button>
+                        </div>
+                    </div>
                 </div>
             );
         }
         if (activeIdentifier) {
-            const label = isSatelliteTrackActive ? `UPLINK ACTIVE: ${activeIdentifier.value}` : `TRACKING: ${activeIdentifier.type} - ${activeIdentifier.value}`;
+            const isCallActive = activeIdentifier.type === 'Mobile Number' && callSession;
+            let label = isSatelliteTrackActive 
+                ? `UPLINK ACTIVE: ${activeIdentifier.value}` 
+                : `TRACKING: ${activeIdentifier.type} - ${activeIdentifier.value}`;
+
+            if (isCallActive) {
+                const state = callSession.callState;
+                if (state === 'DIALING') {
+                    label = `📞 DIALING: ${callSession.formattedNumber} [SS7 IAM SENT]`;
+                } else if (state === 'RINGING') {
+                    label = `🔔 RINGING: ${callSession.formattedNumber} [PAGING TARGET]`;
+                } else if (state === 'CONNECTED') {
+                    label = `🔴 LIVE CALL INTERCEPT: ${callSession.formattedNumber} [${formatCallDuration(callSession.durationSeconds)}]`;
+                } else {
+                    label = `CALL TERMINATED: ${callSession.formattedNumber}`;
+                }
+            }
+
             return (
-                <div className="active-track-actions">
-                    <span className="active-track-label">{label}</span>
-                    <button type="button" onClick={handleStopTrack} className="stop-track-btn">Stop</button>
+                <div className="active-track-actions" style={{ display: 'flex', alignItems: 'center', gap: '0.6rem', flexWrap: 'wrap' }}>
+                    <span className="active-track-label" style={{
+                        color: isCallActive && callSession.callState === 'CONNECTED' ? '#4ade80' : 'var(--text-color)',
+                        fontWeight: 'bold'
+                    }}>
+                        {label}
+                    </span>
+                    {isCallActive && (
+                        <button 
+                            type="button" 
+                            className="header-action-btn"
+                            onClick={() => setIsAudioMuted(!isAudioMuted)}
+                            style={{ opacity: isAudioMuted ? 0.6 : 1 }}
+                        >
+                            {isAudioMuted ? '🔇 Audio Muted' : '🔊 Audio Active'}
+                        </button>
+                    )}
+                    <button type="button" onClick={handleStopTrack} className="stop-track-btn">
+                        {isCallActive ? 'Hang Up' : 'Stop'}
+                    </button>
                     <button type="button" onClick={handlePushToIntelClick}>Push to Intel</button>
-                    {activeIdentifier.type === 'IP Address' ? 
-                        <button type="button" onClick={handleExportIpDetailsClick} disabled={!ipDetails}>Export IP Details</button> :
-                        <button type="button" onClick={handleExportClick}>Export Case File</button>
-                    }
+                    {activeIdentifier.type === 'IP Address' ? (
+                        <button type="button" onClick={handleExportIpDetailsClick} disabled={!ipDetails}>Export IP Details</button>
+                    ) : (
+                        <button type="button" onClick={handleExportClick}>
+                            {activeIdentifier.type === 'Mobile Number' ? 'Export Call Dossier' : 'Export Case File'}
+                        </button>
+                    )}
                 </div>
             );
         }
         return (
-            <form onSubmit={handleStartTrack} className="tracker-form-grid">
-                <div className="form-group">
-                    <label htmlFor="trackingType">Vector Type</label>
-                    <select id="trackingType" value={trackingType} onChange={e => setTrackingType(e.target.value)}>
-                        <option value="IMEI">IMEI</option>
-                        <option value="Mobile Number">Mobile Number</option>
-                        <option value="IP Address">IP Address</option>
-                        <option value="Drone Surveillance">Drone Surveillance</option>
-                    </select>
-                </div>
-                <div className="form-group">
-                    <label htmlFor="trackingInput">Identifier / Coordinates</label>
-                    <input type="text" id="trackingInput" value={trackingInput} onChange={e => setTrackingInput(e.target.value)} placeholder={trackingType === 'Drone Surveillance' ? 'Optional: Lat/Lon' : 'Enter identifier...'}/>
-                </div>
-                <button type="submit">Initiate</button>
-            </form>
+            <div>
+                <form onSubmit={handleStartTrack} className="tracker-form-grid">
+                    <div className="form-group">
+                        <label htmlFor="trackingType">Vector Type</label>
+                        <select id="trackingType" value={trackingType} onChange={e => setTrackingType(e.target.value)}>
+                            <option value="IMEI">IMEI (Cellular 3GPP)</option>
+                            <option value="Mobile Number">Mobile Number (Live Call Intercept)</option>
+                            <option value="IP Address">IP Address</option>
+                            <option value="Drone Surveillance">Drone Surveillance</option>
+                        </select>
+                    </div>
+                    <div className="form-group">
+                        <label htmlFor="trackingInput">Identifier / Phone Number</label>
+                        <input 
+                            type="text" 
+                            id="trackingInput" 
+                            value={trackingInput} 
+                            onChange={e => setTrackingInput(e.target.value)} 
+                            placeholder={
+                                trackingType === 'IMEI' 
+                                    ? 'Enter 15-digit IMEI (e.g. 354892091234567)' 
+                                    : trackingType === 'Mobile Number'
+                                    ? 'Enter phone number (e.g. +1 202 555 0143)'
+                                    : trackingType === 'Drone Surveillance' 
+                                    ? 'Optional: Lat/Lon' 
+                                    : 'Enter identifier...'
+                            }
+                        />
+                    </div>
+                    <button type="submit">
+                        {trackingType === 'Mobile Number' ? 'Dial & Track' : 'Initiate'}
+                    </button>
+                </form>
+                {trackingType === 'IMEI' && !activeIdentifier && (
+                    <div style={{ marginTop: '0.6rem', display: 'flex', alignItems: 'center', gap: '0.5rem', flexWrap: 'wrap', fontSize: '0.75rem' }}>
+                        <span style={{ color: 'var(--border-color)', textTransform: 'uppercase' }}>Quick Fill IMEI:</span>
+                        <button type="button" className="header-action-btn" onClick={() => setTrackingInput('354892098492015')}>iPhone 15 Pro</button>
+                        <button type="button" className="header-action-btn" onClick={() => setTrackingInput('358249114820394')}>Galaxy S24 Ultra</button>
+                        <button type="button" className="header-action-btn" onClick={() => setTrackingInput('356492083910248')}>Pixel 8 Pro</button>
+                        <button type="button" className="header-action-btn" onClick={() => setTrackingInput('864920193481023')}>Iridium Tactical</button>
+                    </div>
+                )}
+                {trackingType === 'Mobile Number' && !activeIdentifier && (
+                    <div style={{ marginTop: '0.6rem', display: 'flex', alignItems: 'center', gap: '0.5rem', flexWrap: 'wrap', fontSize: '0.75rem' }}>
+                        <span style={{ color: 'var(--border-color)', textTransform: 'uppercase' }}>Quick Dial:</span>
+                        <button type="button" className="header-action-btn" onClick={() => setTrackingInput('+1 202 555 0143')}>DC Executive (+1 202)</button>
+                        <button type="button" className="header-action-btn" onClick={() => setTrackingInput('+1 415 555 2671')}>SF Operative (+1 415)</button>
+                        <button type="button" className="header-action-btn" onClick={() => setTrackingInput('+1 212 555 0198')}>NY Target (+1 212)</button>
+                        <button type="button" className="header-action-btn" onClick={() => setTrackingInput('+44 20 7946 0912')}>London Asset (+44 20)</button>
+                    </div>
+                )}
+            </div>
         );
     };
+
+    const coordsData = activeIdentifier ? computeRealCoordinates(targetPos.x, targetPos.y) : null;
 
     return (
         <section className="panel global-tracker-panel" aria-labelledby="global-tracker-title">
@@ -1242,6 +1672,79 @@ ${ipDetails.whois}
             <div className="tracking-container-wrapper">
                 <div className="tracking-container">
                     <div className={`map-container ${isSatelliteTrackActive ? 'satellite-view' : ''}`}>
+                        {coordsData && (
+                            <div 
+                                className="map-coords-badge"
+                                onClick={() => setShowTargetCoords(prev => !prev)}
+                                style={{
+                                    position: 'absolute',
+                                    top: '8px',
+                                    right: '8px',
+                                    background: 'rgba(1, 10, 27, 0.9)',
+                                    border: '1px solid var(--primary-blue)',
+                                    padding: '4px 8px',
+                                    fontSize: '0.75rem',
+                                    fontFamily: 'var(--body-font)',
+                                    color: 'var(--text-color)',
+                                    zIndex: 15,
+                                    cursor: 'pointer',
+                                    display: 'flex',
+                                    alignItems: 'center',
+                                    gap: '6px',
+                                    boxShadow: '0 0 10px rgba(109, 207, 246, 0.25)',
+                                    borderRadius: '2px'
+                                }}
+                                title="Click to toggle live telemetry HUD"
+                            >
+                                <span style={{ width: '6px', height: '6px', borderRadius: '50%', backgroundColor: showTargetCoords ? '#4ade80' : '#6dcff6', display: 'inline-block', animation: 'pulse 1.5s infinite' }} />
+                                <span><strong>LIVE FIX:</strong> {coordsData.decimal}</span>
+                                <span style={{ color: 'var(--border-color)', fontSize: '0.7rem' }}>[GRID: {coordsData.gridX}, {coordsData.gridY}]</span>
+                            </div>
+                        )}
+
+                        {coordsData && showTargetCoords && (
+                            <div 
+                                className="target-coords-hud"
+                                style={{
+                                    left: `${Math.min(65, Math.max(3, targetPos.x + (targetPos.x > 60 ? -32 : 3)))}%`,
+                                    top: `${Math.min(60, Math.max(3, targetPos.y + (targetPos.y > 60 ? -28 : 4)))}%`,
+                                }}
+                                onClick={(e) => e.stopPropagation()}
+                            >
+                                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', borderBottom: '1px solid rgba(109, 207, 246, 0.4)', paddingBottom: '4px', marginBottom: '6px' }}>
+                                    <div style={{ color: 'var(--primary-blue)', fontWeight: 'bold', fontSize: '0.8rem', display: 'flex', alignItems: 'center', gap: '4px' }}>
+                                        <span style={{ width: '6px', height: '6px', borderRadius: '50%', background: '#4ade80', display: 'inline-block', animation: 'pulse 1s infinite' }}></span>
+                                        TARGET REAL-TIME TELEMETRY
+                                    </div>
+                                    <button 
+                                        type="button"
+                                        onClick={() => setShowTargetCoords(false)}
+                                        style={{
+                                            background: 'none',
+                                            border: 'none',
+                                            color: 'var(--border-color)',
+                                            cursor: 'pointer',
+                                            fontSize: '1.1rem',
+                                            lineHeight: '1',
+                                            padding: '0 2px'
+                                        }}
+                                    >
+                                        ×
+                                    </button>
+                                </div>
+                                <div style={{ display: 'flex', flexDirection: 'column', gap: '3px', color: 'var(--text-color)' }}>
+                                    <div><strong style={{ color: 'var(--border-color)' }}>WGS84 GPS:</strong> <span style={{ color: '#4ade80', fontWeight: 'bold' }}>{coordsData.decimal}</span></div>
+                                    <div><strong style={{ color: 'var(--border-color)' }}>DMS:</strong> <span>{coordsData.dms}</span></div>
+                                    <div><strong style={{ color: 'var(--border-color)' }}>GRID COORD:</strong> <span>X: {coordsData.gridX}% | Y: {coordsData.gridY}%</span></div>
+                                    <div><strong style={{ color: 'var(--border-color)' }}>MGRS:</strong> <span>{coordsData.mgrs}</span></div>
+                                    <div><strong style={{ color: 'var(--border-color)' }}>ELEVATION:</strong> <span>{coordsData.elevationMeters}m ASL</span></div>
+                                    <div><strong style={{ color: 'var(--border-color)' }}>ACCURACY:</strong> <span>±{accuracyRadius.toFixed(1)}m</span></div>
+                                    {callSession && <div><strong style={{ color: 'var(--border-color)' }}>CELL TOWER:</strong> <span>{callSession.servingTower?.id || 'TWR-A12'}</span></div>}
+                                    {imeiDetails && <div><strong style={{ color: 'var(--border-color)' }}>3GPP RANGE:</strong> <span>~{imeiDetails.estimatedDistanceMeters}m (TA {imeiDetails.timingAdvance})</span></div>}
+                                </div>
+                            </div>
+                        )}
+
                         {activeIdentifier?.type === 'IP Address' ? (
                             <NetworkPathVisualizer path={networkPath} />
                         ) : (
@@ -1280,44 +1783,92 @@ ${ipDetails.whois}
                                         <g className="uncertainty-area" style={{ transform: `translate(${targetPos.x}px, ${targetPos.y}px)` }}>
                                             <circle cx="0" cy="0" r={accuracyRadius} />
                                         </g>
-                                        <g className={`target-marker ${isSatelliteTrackActive ? 'satellite-lock' : ''}`} style={{ transform: `translate(${targetPos.x}px, ${targetPos.y}px)` }}>
+                                        <g 
+                                            className={`target-marker ${isSatelliteTrackActive ? 'satellite-lock' : ''} ${showTargetCoords ? 'target-locked' : ''}`} 
+                                            style={{ transform: `translate(${targetPos.x}px, ${targetPos.y}px)` }}
+                                            onClick={(e) => {
+                                                e.stopPropagation();
+                                                setShowTargetCoords(prev => !prev);
+                                            }}
+                                            role="button"
+                                            tabIndex={0}
+                                            aria-label="Click to inspect live coordinates"
+                                        >
+                                            {showTargetCoords && (
+                                                <g className="target-reticle-ring">
+                                                    <circle cx="0" cy="0" r="4.5" fill="none" stroke="#6dcff6" strokeWidth="0.3" strokeDasharray="1.5 1" />
+                                                    <line x1="-5.5" y1="0" x2="-2.5" y2="0" stroke="#6dcff6" strokeWidth="0.4" />
+                                                    <line x1="2.5" y1="0" x2="5.5" y2="0" stroke="#6dcff6" strokeWidth="0.4" />
+                                                    <line x1="0" y1="-5.5" x2="0" y2="-2.5" stroke="#6dcff6" strokeWidth="0.4" />
+                                                    <line x1="0" y1="2.5" x2="0" y2="5.5" stroke="#6dcff6" strokeWidth="0.4" />
+                                                </g>
+                                            )}
                                             <circle cx="0" cy="0" r="1.5" />
                                             <circle cx="0" cy="0" r="1.5" className="pulse" />
                                         </g>
                                     </>
                                 )}
-                                {droneState && (
+                                {droneSession && (
                                     <>
-                                        <g className="drone-marker" style={{ transform: `translate(${droneState.pos.x}px, ${droneState.pos.y}px)` }}>
-                                            <path d="M0 -2 L2 1 L0 0 L-2 1 Z" />
-                                        </g>
-                                        <g className="drone-feed-overlay">
-                                            <g clipPath="url(#droneViewClip)">
-                                                <rect x="5" y="55" width="40" height="40" fill="#021027" />
-                                                <g style={{
-                                                    transform: `
-                                                        rotate(${-droneState.heading}, 25, 75)
-                                                        translate(${25 - droneState.pos.x * (500 / droneState.altitude)}, ${75 - droneState.pos.y * (500 / droneState.altitude)})
-                                                        scale(${500 / droneState.altitude})
-                                                    `
-                                                }}>
-                                                    {Array.from({ length: 19 }).map((_, i) => (
-                                                        <g key={`drone-grid-${i}`}>
-                                                            <line x1={(i + 1) * 5} y1="0" x2={(i + 1) * 5} y2="100" className="map-grid" />
-                                                            <line x1="0" y1={(i + 1) * 5} x2="100" y2={(i + 1) * 5} className="map-grid" />
-                                                        </g>
-                                                    ))}
-                                                    {baseStations.map(s => (
-                                                         <g key={`drone-station-${s.id}`}>
-                                                            <circle cx={s.x} cy={s.y} r={s.id.startsWith('SAT') ? 1 : 0.5} className={s.id.startsWith('SAT') ? 'satellite-marker' : 'station-marker'} />
-                                                         </g>
-                                                    ))}
-                                                </g>
-                                                <rect x="5" y="55" width="40" height="40" fill="url(#scanlines)" opacity="0.1" />
+                                        {/* Waypoint Route Layer */}
+                                        {droneSession.flightMode === 'WAYPOINT_PATROL' && droneSession.patrolWaypoints && (
+                                            <g className="drone-waypoints-layer">
+                                                <polyline
+                                                    points={droneSession.patrolWaypoints.map((w: any) => `${w.x},${w.y}`).concat(`${droneSession.patrolWaypoints[0].x},${droneSession.patrolWaypoints[0].y}`).join(' ')}
+                                                    fill="none"
+                                                    stroke="rgba(109, 207, 246, 0.4)"
+                                                    strokeWidth="0.3"
+                                                    strokeDasharray="1.5 1.5"
+                                                />
+                                                {droneSession.patrolWaypoints.map((w: any, idx: number) => (
+                                                    <g key={w.name} style={{ transform: `translate(${w.x}px, ${w.y}px)` }}>
+                                                        <circle cx="0" cy="0" r="1.2" fill={droneSession.currentWaypointIndex === idx ? '#4ade80' : 'rgba(109, 207, 246, 0.5)'} />
+                                                        <text x="2" y="1" fontSize="2" fill="var(--border-color)">{w.name}</text>
+                                                    </g>
+                                                ))}
                                             </g>
-                                            <circle cx="25" cy="75" r="20" className="drone-feed-frame" />
-                                            <text x="7" y="60" className="drone-telemetry">ALT: {droneState.altitude}m</text>
-                                            <text x="7" y="65" className="drone-telemetry">HDG: {droneState.heading}°</text>
+                                        )}
+
+                                        {/* Optical/Thermal Camera Ground Footprint Swath */}
+                                        {(() => {
+                                            const rad = (droneSession.headingDeg - 90) * Math.PI / 180;
+                                            const fovAngle = (40 / Math.max(1, (droneSession.opticalZoom || 1) * 0.4)) * Math.PI / 180;
+                                            const range = Math.max(8, (droneSession.altitudeAglM / 18) / Math.max(1, (droneSession.opticalZoom || 1) * 0.25));
+                                            const p1x = droneSession.pos.x + Math.cos(rad - fovAngle / 2) * range;
+                                            const p1y = droneSession.pos.y + Math.sin(rad - fovAngle / 2) * range;
+                                            const p2x = droneSession.pos.x + Math.cos(rad + fovAngle / 2) * range;
+                                            const p2y = droneSession.pos.y + Math.sin(rad + fovAngle / 2) * range;
+                                            const isIr = droneSession.sensorMode?.includes('IR');
+                                            return (
+                                                <polygon
+                                                    points={`${droneSession.pos.x},${droneSession.pos.y} ${p1x},${p1y} ${p2x},${p2y}`}
+                                                    fill={isIr ? 'rgba(255, 77, 77, 0.15)' : 'rgba(109, 207, 246, 0.15)'}
+                                                    stroke={isIr ? 'rgba(255, 77, 77, 0.6)' : 'rgba(109, 207, 246, 0.6)'}
+                                                    strokeWidth="0.3"
+                                                    strokeDasharray="1 1"
+                                                />
+                                            );
+                                        })()}
+
+                                        {/* Detected Ground Targets on Map */}
+                                        {droneSession.detectedTargets?.map((tgt: any) => (
+                                            <g key={tgt.id} style={{ transform: `translate(${tgt.groundCoord.x}px, ${tgt.groundCoord.y}px)` }}>
+                                                <rect x="-1.5" y="-1.5" width="3" height="3" fill="none" stroke={droneSession.sensorMode?.includes('IR') ? '#ff4d4d' : '#facc15'} strokeWidth="0.3" strokeDasharray="0.8 0.8" />
+                                                <text x="2.5" y="1" fontSize="1.8" fill={droneSession.sensorMode?.includes('IR') ? '#ff4d4d' : '#facc15'}>{tgt.id}</text>
+                                            </g>
+                                        ))}
+
+                                        {/* UAV Aircraft Marker */}
+                                        <g 
+                                            className="drone-aircraft-marker" 
+                                            style={{ 
+                                                transform: `translate(${droneSession.pos.x}px, ${droneSession.pos.y}px) rotate(${droneSession.headingDeg}deg)`,
+                                                transformOrigin: '0 0'
+                                            }}
+                                        >
+                                            <path d="M 0 -4 L 3 2.5 L 0 1 L -3 2.5 Z" fill="var(--primary-blue)" stroke="#fff" strokeWidth="0.4" />
+                                            <circle cx="0" cy="0" r="0.8" fill="#4ade80" />
+                                            <line x1="0" y1="-4" x2="0" y2="-7" stroke="#4ade80" strokeWidth="0.4" strokeDasharray="0.8 0.8" />
                                         </g>
                                     </>
                                 )}
@@ -1325,6 +1876,186 @@ ${ipDetails.whois}
                         )}
                     </div>
                     <div className="tracking-details-column">
+                        {droneSession && (
+                            <div className="details-panel drone-deck-panel">
+                                <div className="log-header" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                                    <span>TACTICAL EO/IR PAYLOAD • {droneSession.callsign}</span>
+                                    <span style={{ color: '#4ade80', fontSize: '0.75rem', fontWeight: 'bold' }}>
+                                        {droneSession.sensorMode} [{droneSession.opticalZoom}X]
+                                    </span>
+                                </div>
+                                <div className="details-content" style={{ padding: '0.6rem' }}>
+                                    {/* Simulated Real-Time Camera Viewport */}
+                                    <div className={`drone-feed-viewport ${
+                                        droneSession.sensorMode === 'IR_FLIR_WHITE' ? 'sensor-flir-white' :
+                                        droneSession.sensorMode === 'IR_FLIR_BLACK' ? 'sensor-flir-black' :
+                                        droneSession.sensorMode === 'NVG_GREEN' ? 'sensor-nvg' : 'sensor-eo'
+                                    }`}>
+                                        <div className="drone-feed-crosshair" />
+                                        <div className="drone-feed-osd">
+                                            <div style={{ display: 'flex', justifyContent: 'space-between' }}>
+                                                <span>{droneSession.callsign} [UAV-RECON]</span>
+                                                <span>LRF: {droneSession.laserRangeM}m</span>
+                                            </div>
+                                            <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '0.65rem' }}>
+                                                <span>LAT: {droneSession.lat.toFixed(4)}°N  LON: {Math.abs(droneSession.lon).toFixed(4)}°W</span>
+                                                <span>GIMBAL: {droneSession.gimbalPitchDeg}° / {droneSession.gimbalYawDeg}°</span>
+                                            </div>
+                                        </div>
+
+                                        {/* AI Computer Vision Bounding Boxes in Video Feed */}
+                                        {droneSession.detectedTargets?.map((tgt: any, idx: number) => (
+                                            <div 
+                                                key={tgt.id} 
+                                                className="drone-target-box"
+                                                style={{
+                                                    top: `${30 + idx * 32}%`,
+                                                    left: `${25 + (idx % 2) * 35}%`,
+                                                    width: '38%',
+                                                }}
+                                            >
+                                                {tgt.label} [{(tgt.confidence * 100).toFixed(0)}%]
+                                            </div>
+                                        ))}
+                                    </div>
+
+                                    {/* Telemetry Matrix Grid */}
+                                    <div style={{
+                                        display: 'grid',
+                                        gridTemplateColumns: '1fr 1fr',
+                                        gap: '0.4rem',
+                                        fontSize: '0.75rem',
+                                        marginTop: '0.6rem',
+                                        background: 'rgba(0, 15, 30, 0.7)',
+                                        padding: '6px 8px',
+                                        borderRadius: '3px',
+                                        border: '1px solid rgba(61, 138, 179, 0.2)'
+                                    }}>
+                                        <div><strong style={{ color: 'var(--primary-blue)' }}>ALTITUDE:</strong> {droneSession.altitudeAglM}m AGL ({droneSession.altitudeMslM}m MSL)</div>
+                                        <div><strong style={{ color: 'var(--primary-blue)' }}>AIRSPEED:</strong> {droneSession.speedKmh} km/h ({droneSession.speedKnots} kts)</div>
+                                        <div><strong style={{ color: 'var(--primary-blue)' }}>HEADING:</strong> {droneSession.headingDeg.toFixed(0)}° (P: {droneSession.pitchDeg}°, R: {droneSession.rollDeg}°)</div>
+                                        <div><strong style={{ color: 'var(--primary-blue)' }}>BATTERY:</strong> <span style={{ color: droneSession.batteryPercent < 30 ? '#f87171' : '#4ade80' }}>{droneSession.batteryPercent}% ({droneSession.batteryVoltageV}V)</span></div>
+                                        <div><strong style={{ color: 'var(--primary-blue)' }}>DATALINK:</strong> {droneSession.linkRssiDbm} dBm ({droneSession.linkQualityPct}%)</div>
+                                        <div><strong style={{ color: 'var(--primary-blue)' }}>AUTOPILOT:</strong> {droneSession.flightMode}</div>
+                                    </div>
+
+                                    {/* Detected Targets Breakdown */}
+                                    {droneSession.detectedTargets && droneSession.detectedTargets.length > 0 && (
+                                        <div style={{ marginTop: '0.6rem' }}>
+                                            <div style={{ fontSize: '0.7rem', color: 'var(--border-color)', fontWeight: 'bold', textTransform: 'uppercase', marginBottom: '0.3rem' }}>
+                                                AI Optical Detections in Sector ({droneSession.detectedTargets.length}):
+                                            </div>
+                                            {droneSession.detectedTargets.map((tgt: any) => (
+                                                <div key={tgt.id} style={{
+                                                    background: 'rgba(2, 16, 39, 0.9)',
+                                                    padding: '4px 6px',
+                                                    marginBottom: '4px',
+                                                    borderLeft: `3px solid ${droneSession.sensorMode.includes('IR') ? '#ff4d4d' : '#facc15'}`,
+                                                    fontSize: '0.75rem'
+                                                }}>
+                                                    <div style={{ display: 'flex', justifyContent: 'space-between', fontWeight: 'bold' }}>
+                                                        <span>{tgt.id}: {tgt.label}</span>
+                                                        <span style={{ color: '#4ade80' }}>{(tgt.confidence * 100).toFixed(0)}% Match</span>
+                                                    </div>
+                                                    <div style={{ color: 'var(--text-color)', fontSize: '0.7rem', opacity: 0.85 }}>
+                                                        Fix: {tgt.groundCoord.lat.toFixed(5)}°N, {Math.abs(tgt.groundCoord.lon).toFixed(5)}°W • {tgt.behavior}
+                                                    </div>
+                                                </div>
+                                            ))}
+                                        </div>
+                                    )}
+                                </div>
+                            </div>
+                        )}
+                        {callSession && (
+                            <div className="details-panel">
+                                <div className="log-header" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                                    <span>LIVE CALL INTERCEPT & ORIGIN</span>
+                                    <span style={{ 
+                                        color: callSession.callState === 'CONNECTED' ? '#4ade80' : '#facc15',
+                                        fontSize: '0.75rem',
+                                        fontWeight: 'bold'
+                                    }}>
+                                        {callSession.callState} • {formatCallDuration(callSession.durationSeconds)}
+                                    </span>
+                                </div>
+                                <div className="details-content">
+                                    {/* Real-time Audio Waveform Equalizer */}
+                                    <div style={{
+                                        display: 'flex',
+                                        alignItems: 'flex-end',
+                                        gap: '3px',
+                                        height: '32px',
+                                        background: 'rgba(0, 15, 30, 0.6)',
+                                        padding: '4px 6px',
+                                        borderRadius: '4px',
+                                        border: '1px solid rgba(109, 207, 246, 0.3)',
+                                        marginBottom: '0.6rem'
+                                    }}>
+                                        <span style={{ fontSize: '0.65rem', color: 'var(--border-color)', marginRight: '4px', alignSelf: 'center' }}>AUDIO RX:</span>
+                                        {(callSession.audioLevels || [10, 20, 35, 25, 45, 60, 30, 20, 15, 5]).map((lvl: number, idx: number) => (
+                                            <div 
+                                                key={idx} 
+                                                style={{
+                                                    flex: 1,
+                                                    height: `${callSession.callState === 'CONNECTED' ? Math.max(10, lvl) : 6}%`,
+                                                    backgroundColor: lvl > 70 ? '#f87171' : lvl > 40 ? '#4ade80' : '#6dcff6',
+                                                    borderRadius: '2px',
+                                                    transition: 'height 0.15s ease'
+                                                }}
+                                            />
+                                        ))}
+                                    </div>
+                                    <p><strong>Target:</strong> {callSession.callerName} ({callSession.formattedNumber})</p>
+                                    <p><strong>Carrier:</strong> {callSession.carrier} ({callSession.country})</p>
+                                    <p><strong>IMSI:</strong> {callSession.imsi}</p>
+                                    <p><strong>Core MSC/VLR:</strong> {callSession.servingMscVlr}</p>
+                                    <p><strong>Voice Bearer:</strong> {callSession.callChannel} • {callSession.codec}</p>
+                                    <p><strong>Origin Serving Cell:</strong> {callSession.servingTower?.id} (Cell ID: {callSession.servingTower?.cellId}, LAC: {callSession.servingTower?.lac})</p>
+                                    <p><strong>Sector Azimuth:</strong> {callSession.servingTower?.azimuthDeg}° (Freq: {callSession.servingTower?.freqBand})</p>
+                                    <p><strong>Timing Advance:</strong> TA {callSession.timingAdvance} (~{callSession.estimatedDistanceMeters}m range)</p>
+                                    <p><strong>Signal Power:</strong> {callSession.signalStrength} dBm</p>
+                                    {callSession.lastTranscript && (
+                                        <div style={{
+                                            background: 'rgba(1, 10, 27, 0.8)',
+                                            padding: '0.4rem 0.6rem',
+                                            borderLeft: '3px solid #6dcff6',
+                                            fontSize: '0.75rem',
+                                            marginTop: '0.5rem',
+                                            fontStyle: 'italic',
+                                            color: '#e0f7ff'
+                                        }}>
+                                            <div style={{ fontSize: '0.65rem', color: 'var(--border-color)', fontWeight: 'bold', fontStyle: 'normal', textTransform: 'uppercase' }}>Decoded Audio Intercept:</div>
+                                            "{callSession.lastTranscript}"
+                                        </div>
+                                    )}
+                                </div>
+                            </div>
+                        )}
+                        {imeiDetails && (
+                            <div className="details-panel">
+                                <div className="log-header">3GPP HARDWARE & EIR</div>
+                                <div className="details-content">
+                                    <p><strong>Device:</strong> {imeiDetails.brand} {imeiDetails.model}</p>
+                                    <p><strong>TAC / SN:</strong> {imeiDetails.tac} | {imeiDetails.serialNumber}</p>
+                                    <p>
+                                        <strong>EIR Status:</strong>{' '}
+                                        <span style={{
+                                            color: imeiDetails.eirStatus === 'WHITELISTED' ? '#4ade80' : imeiDetails.eirStatus === 'BLACKLISTED' ? '#f87171' : '#facc15',
+                                            fontWeight: 'bold'
+                                        }}>
+                                            {imeiDetails.eirStatus}
+                                        </span>
+                                    </p>
+                                    <p><strong>Radio / Modem:</strong> {imeiDetails.radioTech} • {imeiDetails.chipset}</p>
+                                    <p><strong>Serving Cell:</strong> {imeiDetails.servingTower?.id} ({imeiDetails.servingTower?.freqBand})</p>
+                                    <p><strong>Cell ID / LAC:</strong> {imeiDetails.servingTower?.cellId} / LAC {imeiDetails.servingTower?.lac}</p>
+                                    <p><strong>Timing Advance:</strong> TA {imeiDetails.timingAdvance} (~{imeiDetails.estimatedDistanceMeters}m range)</p>
+                                    <p><strong>RSRQ Quality:</strong> {imeiDetails.signalQuality} dB</p>
+                                    <p><strong>Bands:</strong> {imeiDetails.bands?.slice(0, 4).join(', ')}</p>
+                                </div>
+                            </div>
+                        )}
                         {ipDetails && (
                             <div className="details-panel">
                                 <div className="log-header">IP ANALYSIS</div>
@@ -1336,7 +2067,7 @@ ${ipDetails.whois}
                                 </div>
                             </div>
                         )}
-                        {signalDetails && (
+                        {signalDetails && !imeiDetails && (
                            <div className="details-panel">
                                 <div className="log-header">SIGNAL ANALYSIS</div>
                                 <div className="details-content">
@@ -1352,7 +2083,7 @@ ${ipDetails.whois}
                             </div>
                         )}
                         <div className="tracking-log">
-                            <div className="log-header">{isSatelliteTrackActive ? 'SAT-INTEL FEED' : 'RMP STATUS LOG'}</div>
+                            <div className="log-header">{isSatelliteTrackActive ? 'SAT-INTEL FEED' : activeIdentifier?.type === 'IMEI' ? 'CELLULAR TELEMETRY FEED' : 'RMP STATUS LOG'}</div>
                             <div className="log-entries">
                                 {log.map((entry, i) => <p key={i}>{entry}</p>)}
                             </div>
@@ -1430,14 +2161,19 @@ const MapView = ({ caseFiles, onSelectCase, highlightedCaseId, onHighlightCase, 
                         <div className="infocard-details">
                             <div className="infocard-name">{activeCase.subjectName}</div>
                             <div className="infocard-id">{activeCase.caseId}</div>
-                            {activeCase.lastKnownLocation &&
+                            {activeCase.lastKnownLocation && (
                                 <div className="infocard-location">
                                     {activeCase.lastKnownLocation}
                                     {getLocationTime(activeCase.lastKnownLocation) && 
                                         <span className="infocard-time">{getLocationTime(activeCase.lastKnownLocation)}</span>
                                     }
                                 </div>
-                            }
+                            )}
+                            {generateCoords(activeCase.lastKnownLocation) && (
+                                <div style={{ fontSize: '0.75rem', color: '#4ade80', marginTop: '2px', fontFamily: 'var(--body-font)' }}>
+                                    <strong>COORDS:</strong> {(38.8951 + (50 - generateCoords(activeCase.lastKnownLocation)!.y) * 0.0008).toFixed(4)}°N, {(77.0364 - (generateCoords(activeCase.lastKnownLocation)!.x - 50) * 0.001).toFixed(4)}°W [GRID: {generateCoords(activeCase.lastKnownLocation)!.x.toFixed(1)}, {generateCoords(activeCase.lastKnownLocation)!.y.toFixed(1)}]
+                                </div>
+                            )}
                             <button className="infocard-button" onClick={() => onSelectCase(activeCase)}>
                                 View Case File
                             </button>
